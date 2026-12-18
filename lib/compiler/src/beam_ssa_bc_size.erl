@@ -61,7 +61,7 @@ opt([], StMap) -> StMap.
 opt_function(Id, StMap) ->
     #opt_st{anno=Anno,ssa=Linear0,cnt=Count0} = OptSt0 = map_get(Id, StMap),
     ParamInfo = maps:get(parameter_info, Anno, #{}),
-    try opt_blks(Linear0, ParamInfo, StMap, unchanged, Count0, []) of
+    try opt_blks(Linear0, Linear0, ParamInfo, StMap, unchanged, Count0, []) of
         {Linear,Count} ->
             OptSt = OptSt0#opt_st{ssa=Linear,cnt=Count},
             StMap#{Id := OptSt};
@@ -74,17 +74,17 @@ opt_function(Id, StMap) ->
             erlang:raise(Class, Error, Stack)
     end.
 
-opt_blks([{L,#b_blk{is=Is0}=Blk0}|Blks], ParamInfo, StMap, AnyChange, Count0, Acc0) ->
+opt_blks([{L,#b_blk{is=Is0}=Blk0}|Blks], Linear0, ParamInfo, StMap, AnyChange, Count0, Acc0) ->
     case Is0 of
         [#b_set{op=bs_init_writable,dst=Dst}] ->
             Bs = #{st_map => StMap, Dst => {writable,#b_literal{val=0}},
                    seen => sets:new([{version,2}])},
-            try opt_writable(Bs, L, Blk0, Blks, ParamInfo, Count0, Acc0) of
+            try opt_writable(Bs, L, Blk0, Blks, Linear0, ParamInfo, Count0, Acc0) of
                 {Acc,Count} ->
-                    opt_blks(Blks, ParamInfo, StMap, changed, Count, Acc)
+                    opt_blks(Blks, Linear0, ParamInfo, StMap, changed, Count, Acc)
             catch
                 throw:not_possible ->
-                    opt_blks(Blks, ParamInfo, StMap, AnyChange, Count0, [{L,Blk0}|Acc0])
+                    opt_blks(Blks, Linear0, ParamInfo, StMap, AnyChange, Count0, [{L,Blk0}|Acc0])
             end;
         [#b_set{op=bs_init_writable,dst=InitDst}=_Init,
          #b_set{op=bs_create_bin,dst=BinDst,args=[_,_,InitDst|_]}=Create|_] ->
@@ -98,57 +98,91 @@ opt_blks([{L,#b_blk{is=Is0}=Blk0}|Blks], ParamInfo, StMap, AnyChange, Count0, Ac
             Expr = make_expr_tree(Call),
             try cg_size_calc(Expr, L, Blk0, Count0, Acc0) of
                 {Acc,Count} ->
-                    opt_blks(Blks, ParamInfo, StMap, changed, Count, Acc)
+                    opt_blks(Blks, Linear0, ParamInfo, StMap, changed, Count, Acc)
             catch
                 throw:not_possible ->
-                    opt_blks(Blks, ParamInfo, StMap, AnyChange, Count0, [{L,Blk0}|Acc0])
+                    opt_blks(Blks, Linear0, ParamInfo, StMap, AnyChange, Count0, [{L,Blk0}|Acc0])
             end;
         _ ->
-            opt_blks(Blks, ParamInfo, StMap, AnyChange, Count0, [{L,Blk0}|Acc0])
+            opt_blks(Blks, Linear0, ParamInfo, StMap, AnyChange, Count0, [{L,Blk0}|Acc0])
     end;
-opt_blks([], _ParamInfo, _StMap, changed, Count, Acc) ->
+opt_blks([], _Linear0, _ParamInfo, _StMap, changed, Count, Acc) ->
     {reverse(Acc),Count};
-opt_blks([], _ParamInfo, _StMap, unchanged, _Count, _Acc) ->
+opt_blks([], _Linear0, _ParamInfo, _StMap, unchanged, _Count, _Acc) ->
     none.
 
-opt_writable(Bs0, L, Blk, Blks, ParamInfo, Count0, Acc0) ->
+opt_writable(Bs0, L, Blk, Blks, Linear0, ParamInfo, Count0, Acc0) ->
     case {Blk,Blks} of
         {#b_blk{last=#b_br{succ=Next,fail=Next}},
          [{Next,#b_blk{is=[#b_set{op=call,args=[_|Args],dst=Dst}=Call|_]}}|_]} ->
-            ensure_not_match_context(Call, ParamInfo),
-
             ArgTypes = #{Arg => {arg,Arg} || Arg <- Args},
             Bs = maps:merge(ArgTypes, Bs0),
             Result = map_get(Dst, call_size_func(Call, Bs)),
             Expr = make_expr_tree(Result),
+            ensure_safe_match_contexts(Expr, ParamInfo, Linear0),
             cg_size_calc(Expr, L, Blk, Count0, Acc0);
         {_,_} ->
             throw(not_possible)
     end.
 
-ensure_not_match_context(#b_set{anno=Anno,args=[_|Args]}, ParamInfo) ->
-    case maps:get(bsm_info, Anno, []) of
-        context_reused ->
-            %% The generator is a match context. The optimization is
-            %% not safe. Example:
-            %%
-            %%     f(<<B/binary>>) ->
-            %%          << <<V>> || <<V>> <= B >>.
-            throw(not_possible);
-        _ ->
-            case any(fun(V) ->
-                             member(accepts_match_context,
-                                    maps:get(V, ParamInfo, []))
-                     end, Args) of
-                true ->
-                    %% Match context is passed from the calling function. Example:
-                    %%    f0(<<B/binary>>) -> f1(B).
-                    %%    f1(B) -> << <<V>> || <<V>> <= B >>.
-                    throw(not_possible);
-                false ->
-                    ok
+%% Match contexts are only allowed as arguments to bit_size/1.
+ensure_safe_match_contexts(Expr, ParamInfo, Linear) ->
+    case non_bit_size_vars(Expr, []) of
+        [] ->
+            ok;
+        Vars ->
+            MatchCtxs = find_match_contexts(Linear, ParamInfo),
+            case any(fun(V) -> is_map_key(V, MatchCtxs) end, Vars) of
+                true -> throw(not_possible);
+                false -> ok
             end
     end.
+
+non_bit_size_vars({{bif,bit_size},[#b_var{}]}, Acc) ->
+    Acc;
+non_bit_size_vars({_Op,Args}, Acc) ->
+    non_bit_size_vars_list(Args, Acc);
+non_bit_size_vars(#b_var{}=V, Acc) ->
+    [V|Acc];
+non_bit_size_vars(#b_literal{}, Acc) ->
+    Acc;
+non_bit_size_vars(none, _Acc) ->
+    throw(not_possible).
+
+non_bit_size_vars_list([A|As], Acc0) ->
+    Acc = non_bit_size_vars(A, Acc0),
+    non_bit_size_vars_list(As, Acc);
+non_bit_size_vars_list([], Acc) ->
+    Acc.
+
+find_match_contexts(Linear, ParamInfo) ->
+    Ctx0 = #{V => true || V := Info <- ParamInfo,
+                          member(accepts_match_context, Info)},
+    find_match_contexts_1(Linear, Ctx0).
+
+find_match_contexts_1([{_,#b_blk{is=Is}}|Blks], Ctx0) ->
+    Ctx = find_match_contexts_is(Is, Ctx0),
+    find_match_contexts_1(Blks, Ctx);
+find_match_contexts_1([], Ctx) ->
+    Ctx.
+
+find_match_contexts_is([#b_set{op=Op,dst=Dst}|Is], Ctx)
+  when Op =:= bs_start_match; Op =:= bs_match ->
+    find_match_contexts_is(Is, Ctx#{Dst => true});
+find_match_contexts_is([#b_set{op=copy,args=[Src],dst=Dst}|Is], Ctx)
+  when is_map_key(Src, Ctx) ->
+    find_match_contexts_is(Is, Ctx#{Dst => true});
+find_match_contexts_is([#b_set{op=phi,args=Args,dst=Dst}|Is], Ctx) ->
+    case any(fun({Arg,_}) -> is_map_key(Arg, Ctx) end, Args) of
+        true ->
+            find_match_contexts_is(Is, Ctx#{Dst => true});
+        false ->
+            find_match_contexts_is(Is, Ctx)
+    end;
+find_match_contexts_is([_|Is], Ctx) ->
+    find_match_contexts_is(Is, Ctx);
+find_match_contexts_is([], Ctx) ->
+    Ctx.
 
 %%%
 %%% Traverse the SSA code of the binary comprehension functions to

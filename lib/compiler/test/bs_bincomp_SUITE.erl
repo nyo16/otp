@@ -149,8 +149,16 @@ mixed(Config) when is_list(Config) ->
     gen_data(256),
     gen_data(512),
 
-    <<1,2,3>> = cs_default(match_context_1(<<1,2,3>>)),
-    <<4,5,6>> = cs_default(match_context_2(<<4,5,6>>)),
+    <<1,2,3>> = cs(match_context_1(<<1,2,3>>)),
+    <<4,5,6>> = cs(match_context_2(<<4,5,6>>)),
+    <<2,3,4>> = cs(match_context_3(<<99,1,2,3>>)),
+    <<2:5,3:5,4:5>> = cs(match_context_4(<<5:3,1:5,2:5,3:5,7:3>>)),
+    <<2,3,4,5>> = cs(match_context_5(<<99,1,2,3,4>>)),
+    <<>> = match_context_5(<<99,2,3,4>>),
+    <<1:16,2:16,3:16>> = cs(match_context_6(<<99,1,2,3>>, 16)),
+    <<2,3,4>> = cs(match_context_7(id(<<1,2,3>>))),
+    ?assertError({bad_generator,42}, match_context_7(id(42))),
+    ?assertError(badarg, match_context_bad_size(id(<<1,2>>))),
 
     <<255>> = over_complex_generator(),
     ?assertError(_, float_segment_size()),
@@ -207,6 +215,29 @@ match_context_2(<<B/binary>>) ->
 
 do_match_context_2(B) ->
     << <<V>> || <<V>> <= B >>.
+
+match_context_3(<<_H:8,B/binary>>) ->
+    << <<(V+1)>> || <<V>> <= B >>.
+
+match_context_4(<<_:3,B/bits>>) ->
+    << <<(V+1):5>> || <<V:5>> <= B >>.
+
+match_context_5(<<_H:8,B/binary>>) ->
+    case B of
+        <<1,_/binary>> ->
+            << <<(V+1)>> || <<V>> <= B >>;
+        _ ->
+            <<>>
+    end.
+
+match_context_6(<<_H:8,B/binary>>, Sz) ->
+    << <<V:Sz>> || <<V:8>> <= B >>.
+
+match_context_7(Bin) ->
+    << <<(V+1)>> || <<V>> <= Bin >>.
+
+match_context_bad_size(<<B/binary>>) ->
+    << <<V:B>> || <<V:8>> <= B >>.
 
 %% Would crash beam_ssa_bc_size when the no_copt option was given.
 over_complex_generator() ->
@@ -451,14 +482,14 @@ sizes(Config) when is_list(Config) ->
     %% Binary generators.
 
     Fun10 = fun(Bin) ->
-		    cs(<< <<E:16>> || <<E:8>> <= id(Bin) >>)
+		    cs(<< <<E:16>> || <<E:8>> <= Bin >>)
             end,
     <<>> = Fun10(<<>>),
     <<1:16>> = Fun10(<<1>>),
     <<1:16,2:16>> = Fun10(<<1,2>>),
 
     Fun11 = fun(Bin) ->
-		    cs(<< <<E:8>> || <<E:16>> <= id(Bin) >>)
+		    cs(<< <<E:8>> || <<E:16>> <= Bin >>)
             end,
     <<>> = Fun11(<<>>),
     <<1>> = Fun11(<<1:16>>),
@@ -470,7 +501,7 @@ sizes(Config) when is_list(Config) ->
     <<1,2>> = Fun11(<<1:16,2:16,255:15>>),
 
     Fun12 = fun(Bin, Sz1, Sz2) ->
-		    cs(<< <<E:Sz1>> || <<E:Sz2>> <= id(Bin) >>)
+		    cs(<< <<E:Sz1>> || <<E:Sz2>> <= Bin >>)
 	    end,
     <<>> = Fun12(<<>>, 1, 1),
     Binary = list_to_binary(lists:seq(0, 255)),
